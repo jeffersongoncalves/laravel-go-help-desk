@@ -1,0 +1,222 @@
+// Package helpdesk is help desk and ticketing for Laravel for Go: tickets with departments,
+// categories, comments (replies, internal notes, system comments), attachments, watchers, an
+// audit history, status rules and SLA policies (business hours, pauses, breach checks). Every
+// change dispatches an event (see events.go).
+package helpdesk
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"slices"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/web"
+)
+
+// Actor is who acts: a user type label and its id (any key type), plus optional display fields
+// copied into metadata, so the ticket still names them after a rename or delete.
+type Actor struct {
+	Kind  string
+	ID    string
+	Name  string
+	Email string
+}
+
+// NewActor returns an actor of kind with id (any key type).
+func NewActor(kind string, id any) Actor { return Actor{Kind: kind, ID: fmt.Sprint(id)} }
+
+// Named returns a copy with display fields.
+func (a Actor) Named(name, email string) Actor {
+	a.Name, a.Email = name, email
+	return a
+}
+
+// Snapshot is {"name", "email"} with only the fields that are set.
+func (a Actor) Snapshot() map[string]any {
+	s := map[string]any{}
+	if a.Name != "" {
+		s["name"] = a.Name
+	}
+	if a.Email != "" {
+		s["email"] = a.Email
+	}
+	return s
+}
+
+// TicketStatus is where a ticket is in its life.
+type TicketStatus string
+
+// Statuses.
+const (
+	Open       TicketStatus = "open"
+	Pending    TicketStatus = "pending"
+	InProgress TicketStatus = "in_progress"
+	OnHold     TicketStatus = "on_hold"
+	Resolved   TicketStatus = "resolved"
+	Closed     TicketStatus = "closed"
+)
+
+// Statuses lists every status.
+var Statuses = []TicketStatus{Open, Pending, InProgress, OnHold, Resolved, Closed}
+
+// AllowedTransitions are the statuses s may move to. Closed goes back to Open only when reopening
+// is allowed.
+func (s TicketStatus) AllowedTransitions(allowReopen bool) []TicketStatus {
+	switch s {
+	case Open:
+		return []TicketStatus{Pending, InProgress, OnHold, Resolved, Closed}
+	case Pending:
+		return []TicketStatus{Open, InProgress, OnHold, Resolved, Closed}
+	case InProgress:
+		return []TicketStatus{Pending, OnHold, Resolved, Closed}
+	case OnHold:
+		return []TicketStatus{Open, Pending, InProgress, Resolved, Closed}
+	case Resolved:
+		return []TicketStatus{Open, Closed}
+	case Closed:
+		if allowReopen {
+			return []TicketStatus{Open}
+		}
+	}
+	return nil
+}
+
+// CanTransitionTo reports whether s may move to to.
+func (s TicketStatus) CanTransitionTo(to TicketStatus, allowReopen bool) bool {
+	return slices.Contains(s.AllowedTransitions(allowReopen), to)
+}
+
+// IsOpen: Resolved and Closed are done; everything else is still being worked.
+func (s TicketStatus) IsOpen() bool { return s != Resolved && s != Closed }
+
+// PausesSLA: Pending and OnHold stop the resolution SLA clock.
+func (s TicketStatus) PausesSLA() bool { return s == Pending || s == OnHold }
+
+// ParseStatus checks a status value.
+func ParseStatus(value string) (TicketStatus, error) {
+	if s := TicketStatus(value); slices.Contains(Statuses, s) {
+		return s, nil
+	}
+	return "", invalid("Unknown TicketStatus `%s`.", value)
+}
+
+// TicketPriority is how urgent a ticket is.
+type TicketPriority string
+
+// Priorities.
+const (
+	Low    TicketPriority = "low"
+	Medium TicketPriority = "medium"
+	High   TicketPriority = "high"
+	Urgent TicketPriority = "urgent"
+)
+
+// Priorities lists every priority, lowest first.
+var Priorities = []TicketPriority{Low, Medium, High, Urgent}
+
+// Weight is 1 (low) to 4 (urgent), for sorting.
+func (p TicketPriority) Weight() int { return slices.Index(Priorities, p) + 1 }
+
+// CommentType: Note is internal (operators only); System has no author.
+type CommentType string
+
+// Comment types.
+const (
+	Reply  CommentType = "reply"
+	Note   CommentType = "note"
+	System CommentType = "system"
+)
+
+// HistoryAction is what a history entry records.
+type HistoryAction string
+
+// History actions.
+const (
+	ActionCreated           HistoryAction = "created"
+	ActionStatusChanged     HistoryAction = "status_changed"
+	ActionPriorityChanged   HistoryAction = "priority_changed"
+	ActionAssigned          HistoryAction = "assigned"
+	ActionUnassigned        HistoryAction = "unassigned"
+	ActionCommentAdded      HistoryAction = "comment_added"
+	ActionAttachmentAdded   HistoryAction = "attachment_added"
+	ActionAttachmentRemoved HistoryAction = "attachment_removed"
+	ActionClosed            HistoryAction = "closed"
+	ActionReopened          HistoryAction = "reopened"
+)
+
+func invalid(format string, args ...any) error {
+	return &web.Error{Status: http.StatusUnprocessableEntity, Message: fmt.Sprintf(format, args...)}
+}
+
+// Config holds the package settings.
+type Config struct {
+	// ReferencePrefix: reference numbers are <prefix>-00042. Default HD.
+	ReferencePrefix string
+	DefaultStatus   TicketStatus
+	DefaultPriority TicketPriority
+	// AllowReopen is HELPDESK_ALLOW_REOPEN, default true: closed tickets may go back to open.
+	AllowReopen bool
+	// AutoCloseDays is HELPDESK_AUTO_CLOSE_DAYS: help-desk:close-stale closes resolved tickets
+	// idle this long (0 = not configured).
+	AutoCloseDays int
+	// AppKey and AppName (HELPDESK_APP_KEY / HELPDESK_APP_NAME) are stamped on tickets when
+	// several apps share the tables.
+	AppKey, AppName string
+	// AttachmentDisk is HELPDESK_ATTACHMENT_DISK, default local.
+	AttachmentDisk    string
+	AttachmentPath    string
+	AllowedExtensions []string
+	MaxFileSizeKB     int
+}
+
+// DefaultConfig is the config without env vars.
+func DefaultConfig() Config {
+	return Config{ReferencePrefix: "HD", DefaultStatus: Open, DefaultPriority: Medium, AllowReopen: true,
+		AttachmentDisk: "local", AttachmentPath: "help-desk/attachments",
+		AllowedExtensions: []string{"jpg", "jpeg", "png", "gif", "pdf", "doc", "docx", "xls", "xlsx", "csv", "txt", "zip"},
+		MaxFileSizeKB:     10240}
+}
+
+// HelpDesk is the package.
+type HelpDesk struct {
+	configure []func(cfg *Config)
+	config    Config
+}
+
+// New returns the package. configure runs after the env vars.
+func New(configure ...func(cfg *Config)) *HelpDesk {
+	cfg := DefaultConfig()
+	for _, c := range configure {
+		c(&cfg)
+	}
+	return &HelpDesk{configure: configure, config: cfg}
+}
+
+// Register reads HELPDESK_*, adds the migration and the help-desk:* commands. Schedule the
+// commands in the app.
+func (h *HelpDesk) Register(app *laravel.Registrar) error {
+	env := app.Env()
+	cfg := DefaultConfig()
+	cfg.AllowReopen = env.Bool("HELPDESK_ALLOW_REOPEN", cfg.AllowReopen)
+	cfg.AutoCloseDays = env.Int("HELPDESK_AUTO_CLOSE_DAYS", 0)
+	cfg.AppKey = env.String("HELPDESK_APP_KEY", "")
+	cfg.AppName = env.String("HELPDESK_APP_NAME", "")
+	cfg.AttachmentDisk = env.String("HELPDESK_ATTACHMENT_DISK", cfg.AttachmentDisk)
+	for _, c := range h.configure {
+		c(&cfg)
+	}
+	h.config = cfg
+	app.Services(h)
+	app.Migrations(Migrations...)
+	app.Commands(&CheckSLABreachesCommand{}, &CloseStaleCommand{})
+	return nil
+}
+
+// From resolves the registered service.
+func From(ctx context.Context) *HelpDesk { return laravel.ServicesOf[*HelpDesk](ctx) }
+
+// Config returns the settings in use.
+func (h *HelpDesk) Config() Config { return h.config }
+
+func settings(ctx context.Context) Config { return From(ctx).config }
