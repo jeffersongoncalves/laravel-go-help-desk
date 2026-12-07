@@ -2,6 +2,10 @@
 
 # Laravel Go Help Desk
 
+[![Release](https://img.shields.io/github/v/release/jeffersongoncalves/laravel-go-help-desk?style=flat-square)](https://github.com/jeffersongoncalves/laravel-go-help-desk/releases)
+[![Tests](https://img.shields.io/github/actions/workflow/status/jeffersongoncalves/laravel-go-help-desk/tests.yml?branch=main&label=tests&style=flat-square)](https://github.com/jeffersongoncalves/laravel-go-help-desk/actions/workflows/tests.yml)
+[![License](https://img.shields.io/github/license/jeffersongoncalves/laravel-go-help-desk?style=flat-square)](LICENSE.md)
+
 Help desk and ticketing for [Laravel for Go](https://go.laravel.com): tickets with departments, categories, comments (replies, internal notes, system comments), attachments, watchers, an audit history, status rules and SLA policies (business hours, pauses, breach checks). Every change dispatches an event.
 
 Go port of [jeffersongoncalves/laravel-help-desk](https://github.com/jeffersongoncalves/laravel-help-desk). Every operation returns an `error`; a disallowed status change, file type or file size is a `*web.Error` with status 422.
