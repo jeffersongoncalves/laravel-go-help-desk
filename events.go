@@ -76,4 +76,10 @@ type SLAFirstResponseBreached struct{ Ticket Ticket }
 // SLAResolutionBreached is dispatched once per ticket by CheckBreaches.
 type SLAResolutionBreached struct{ Ticket Ticket }
 
+// InboundEmailReceived is dispatched when StoreInbound saves a new email.
+type InboundEmailReceived struct{ Email InboundEmail }
+
+// InboundEmailProcessed is dispatched when an email became a ticket or a reply.
+type InboundEmailProcessed struct{ Email InboundEmail }
+
 func emit(ctx context.Context, e any) error { return event.Dispatch(ctx, e) }

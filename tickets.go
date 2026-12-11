@@ -48,6 +48,8 @@ type NewTicket struct {
 	// CompanyName is stored as metadata.company.name (there's no companies table).
 	CompanyName string
 	DueAt       *time.Time
+	// EmailMessageID is the Message-ID of the email that opened the ticket, for threading replies.
+	EmailMessageID string
 	// Metadata is extra metadata; requester, company and app are set by the package.
 	Metadata map[string]any
 }
@@ -82,7 +84,7 @@ func OpenTicket(ctx context.Context, requester Actor, n NewTicket) (Ticket, erro
 	t := Ticket{UUID: uuid, ReferenceNumber: "TMP-" + uuid, DepartmentID: n.DepartmentID, CategoryID: n.CategoryID,
 		UserType: requester.Kind, UserID: requester.ID, Title: n.Title, Description: n.Description,
 		Status: string(cfg.DefaultStatus), Priority: string(priority), Source: source, AppKey: opt(cfg.AppKey),
-		CompanyID: opt(n.CompanyID), DueAt: n.DueAt, Metadata: ptr(db.NewJSON(metadata))}
+		CompanyID: opt(n.CompanyID), DueAt: n.DueAt, EmailMessageID: opt(n.EmailMessageID), Metadata: ptr(db.NewJSON(metadata))}
 	if err := model.Create(ctx, &t); err != nil {
 		return t, err
 	}
@@ -211,8 +213,8 @@ func (t *Ticket) Unassign(ctx context.Context, by *Actor) error {
 	return emit(ctx, TicketUnassigned{Ticket: *t, By: by})
 }
 
-func (t *Ticket) comment(ctx context.Context, author *Actor, body string, kind CommentType) (TicketComment, error) {
-	c := TicketComment{TicketID: t.ID, Body: body, CommentType: string(kind), IsInternal: kind == Note}
+func (t *Ticket) comment(ctx context.Context, author *Actor, body string, kind CommentType, emailMessageID string) (TicketComment, error) {
+	c := TicketComment{TicketID: t.ID, Body: body, CommentType: string(kind), IsInternal: kind == Note, EmailMessageID: opt(emailMessageID)}
 	if author != nil {
 		c.AuthorType, c.AuthorID = &author.Kind, &author.ID
 		c.Metadata = ptr(db.NewJSON(map[string]any{"author": author.Snapshot()}))
@@ -236,17 +238,17 @@ func (t *Ticket) comment(ctx context.Context, author *Actor, body string, kind C
 // Reply adds a public reply. The first one from someone other than the requester is the SLA
 // first response.
 func (t *Ticket) Reply(ctx context.Context, author Actor, body string) (TicketComment, error) {
-	return t.comment(ctx, &author, body, Reply)
+	return t.comment(ctx, &author, body, Reply, "")
 }
 
 // Note adds an internal note, never a first response.
 func (t *Ticket) Note(ctx context.Context, author Actor, body string) (TicketComment, error) {
-	return t.comment(ctx, &author, body, Note)
+	return t.comment(ctx, &author, body, Note, "")
 }
 
 // SystemComment adds a comment without an author: no event, history or last_replied_at.
 func (t *Ticket) SystemComment(ctx context.Context, body string) (TicketComment, error) {
-	return t.comment(ctx, nil, body, System)
+	return t.comment(ctx, nil, body, System, "")
 }
 
 // Comments lists comments, oldest first; internal notes only when includeInternal.

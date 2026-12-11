@@ -9,8 +9,13 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/middleware"
+	"go.laravel.com/rate"
+	"go.laravel.com/routing"
 	"go.laravel.com/web"
 )
 
@@ -168,6 +173,34 @@ type Config struct {
 	AttachmentPath    string
 	AllowedExtensions []string
 	MaxFileSizeKB     int
+
+	// CannedVariables resolves extra {name} placeholders of canned responses.
+	CannedVariables map[string]CannedVariable
+
+	// ResolveRequester finds who sent an inbound email. nil, or a nil Actor, fails the email
+	// ("No user found").
+	ResolveRequester func(ctx context.Context, email, name string) (*Actor, error)
+	// WebhookPrefix is where the inbound routes live (POST <prefix>/mailgun|sendgrid|resend|
+	// postmark), default help-desk/webhooks; "" = no routes. Each fails closed (403) until its
+	// secret is set.
+	WebhookPrefix string
+	// WebhookRateLimit is requests per minute per client on those routes, default 60 (0 = off).
+	WebhookRateLimit int
+	// MailgunSigningKey is HELPDESK_MAILGUN_SIGNING_KEY.
+	MailgunSigningKey string
+	// SendGridWebhookUsername/Password are HELPDESK_SENDGRID_WEBHOOK_USERNAME/PASSWORD (basic auth).
+	SendGridWebhookUsername, SendGridWebhookPassword string
+	// PostmarkWebhookUsername/Password are HELPDESK_POSTMARK_WEBHOOK_USERNAME/PASSWORD (basic auth).
+	PostmarkWebhookUsername, PostmarkWebhookPassword string
+	// ResendWebhookSecret is HELPDESK_RESEND_WEBHOOK_SECRET (Svix, whsec_...).
+	ResendWebhookSecret string
+	// ResendAPIKey is HELPDESK_RESEND_API_KEY (or RESEND_API_KEY): fetches the body Resend's
+	// webhook leaves out.
+	ResendAPIKey string
+	// StoreRawPayload is HELPDESK_STORE_RAW_PAYLOAD: keep the webhook body on the email.
+	StoreRawPayload bool
+	// InboundRetentionDays is how long help-desk:clean-emails keeps processed emails, default 30.
+	InboundRetentionDays int
 }
 
 // DefaultConfig is the config without env vars.
@@ -175,7 +208,7 @@ func DefaultConfig() Config {
 	return Config{ReferencePrefix: "HD", DefaultStatus: Open, DefaultPriority: Medium, AllowReopen: true,
 		AttachmentDisk: "local", AttachmentPath: "help-desk/attachments",
 		AllowedExtensions: []string{"jpg", "jpeg", "png", "gif", "pdf", "doc", "docx", "xls", "xlsx", "csv", "txt", "zip"},
-		MaxFileSizeKB:     10240}
+		MaxFileSizeKB:     10240, WebhookPrefix: "help-desk/webhooks", WebhookRateLimit: 60, InboundRetentionDays: 30}
 }
 
 // HelpDesk is the package.
@@ -193,8 +226,8 @@ func New(configure ...func(cfg *Config)) *HelpDesk {
 	return &HelpDesk{configure: configure, config: cfg}
 }
 
-// Register reads HELPDESK_*, adds the migration and the help-desk:* commands. Schedule the
-// commands in the app.
+// Register reads HELPDESK_*, adds the migrations, the help-desk:* commands, the inbound email job
+// and webhook routes. Schedule the commands in the app.
 func (h *HelpDesk) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	cfg := DefaultConfig()
@@ -203,13 +236,32 @@ func (h *HelpDesk) Register(app *laravel.Registrar) error {
 	cfg.AppKey = env.String("HELPDESK_APP_KEY", "")
 	cfg.AppName = env.String("HELPDESK_APP_NAME", "")
 	cfg.AttachmentDisk = env.String("HELPDESK_ATTACHMENT_DISK", cfg.AttachmentDisk)
+	cfg.MailgunSigningKey = env.String("HELPDESK_MAILGUN_SIGNING_KEY", "")
+	cfg.SendGridWebhookUsername = env.String("HELPDESK_SENDGRID_WEBHOOK_USERNAME", "")
+	cfg.SendGridWebhookPassword = env.String("HELPDESK_SENDGRID_WEBHOOK_PASSWORD", "")
+	cfg.PostmarkWebhookUsername = env.String("HELPDESK_POSTMARK_WEBHOOK_USERNAME", "")
+	cfg.PostmarkWebhookPassword = env.String("HELPDESK_POSTMARK_WEBHOOK_PASSWORD", "")
+	cfg.ResendWebhookSecret = env.String("HELPDESK_RESEND_WEBHOOK_SECRET", "")
+	cfg.ResendAPIKey = env.String("HELPDESK_RESEND_API_KEY", env.String("RESEND_API_KEY", ""))
+	cfg.StoreRawPayload = env.Bool("HELPDESK_STORE_RAW_PAYLOAD", false)
 	for _, c := range h.configure {
 		c(&cfg)
 	}
 	h.config = cfg
 	app.Services(h)
-	app.Migrations(Migrations...)
-	app.Commands(&CheckSLABreachesCommand{}, &CloseStaleCommand{})
+	app.Migrations(append(slices.Clone(Migrations), EmailMigrations...)...)
+	app.Commands(&CheckSLABreachesCommand{}, &CloseStaleCommand{}, &CleanEmailsCommand{})
+	app.Jobs(ProcessInboundEmail{})
+	if prefix := strings.Trim(cfg.WebhookPrefix, "/"); prefix != "" {
+		app.Bare(func(route *routing.Router, _ *config.Config) {
+			for _, driver := range []string{"mailgun", "sendgrid", "resend", "postmark"} {
+				r := route.Post("/"+prefix+"/"+driver, h.inbound(driver)).Name("help-desk.webhooks." + driver)
+				if cfg.WebhookRateLimit > 0 {
+					r.Middleware(middleware.Throttle{Limit: rate.PerMinute(cfg.WebhookRateLimit), Bucket: "help-desk.webhooks"})
+				}
+			}
+		})
+	}
 	return nil
 }
 

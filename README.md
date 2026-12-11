@@ -6,7 +6,7 @@
 [![Tests](https://img.shields.io/github/actions/workflow/status/jeffersongoncalves/laravel-go-help-desk/tests.yml?branch=main&label=tests&style=flat-square)](https://github.com/jeffersongoncalves/laravel-go-help-desk/actions/workflows/tests.yml)
 [![License](https://img.shields.io/github/license/jeffersongoncalves/laravel-go-help-desk?style=flat-square)](LICENSE.md)
 
-Help desk and ticketing for [Laravel for Go](https://go.laravel.com): tickets with departments, categories, comments (replies, internal notes, system comments), attachments, watchers, an audit history, status rules and SLA policies (business hours, pauses, breach checks). Every change dispatches an event.
+Help desk and ticketing for [Laravel for Go](https://go.laravel.com): tickets with departments, categories, comments (replies, internal notes, system comments), attachments, watchers, an audit history, status rules, SLA policies (business hours, pauses, breach checks), canned responses, a knowledge base and inbound email (Mailgun, SendGrid, Resend, Postmark). Every change dispatches an event.
 
 Go port of [jeffersongoncalves/laravel-help-desk](https://github.com/jeffersongoncalves/laravel-help-desk). Every operation returns an `error`; a disallowed status change, file type or file size is a `*web.Error` with status 422.
 
@@ -26,11 +26,12 @@ laravel.Options{
 }
 ```
 
-`Register` adds the migration (nine `help_desk_*` tables) and two commands. Schedule them in the app:
+`Register` adds the migrations (thirteen `help_desk_*` tables), three commands, the inbound email job and the webhook routes. Schedule the commands in the app:
 
 ```go
 s.Command("help-desk:check-sla-breaches").EveryFiveMinutes()
 s.Command("help-desk:close-stale").Daily()
+s.Command("help-desk:clean-emails").Daily()
 ```
 
 ## Configuration
@@ -41,8 +42,14 @@ s.Command("help-desk:close-stale").Daily()
 | `HELPDESK_AUTO_CLOSE_DAYS` | | `help-desk:close-stale` closes resolved tickets idle this long |
 | `HELPDESK_APP_KEY` / `HELPDESK_APP_NAME` | | Stamped on tickets when several apps share the tables |
 | `HELPDESK_ATTACHMENT_DISK` | `local` | |
+| `HELPDESK_MAILGUN_SIGNING_KEY` | | Mailgun webhook signing key |
+| `HELPDESK_SENDGRID_WEBHOOK_USERNAME` / `_PASSWORD` | | Basic auth of the SendGrid Inbound Parse URL |
+| `HELPDESK_POSTMARK_WEBHOOK_USERNAME` / `_PASSWORD` | | Basic auth of the Postmark inbound URL |
+| `HELPDESK_RESEND_WEBHOOK_SECRET` | | Resend (Svix) signing secret, `whsec_...` |
+| `HELPDESK_RESEND_API_KEY` | `RESEND_API_KEY` | Fetches the body Resend's webhook leaves out |
+| `HELPDESK_STORE_RAW_PAYLOAD` | `false` | Keep the webhook body on the inbound email |
 
-The rest (reference prefix `HD`, default status and priority, attachment path, allowed extensions, 10 MB limit) is set in code: `hd.New(func(cfg *hd.Config) { cfg.ReferencePrefix = "SUP" })`.
+The rest (reference prefix `HD`, default status and priority, attachment path, allowed extensions, 10 MB limit, webhook prefix `help-desk/webhooks` and its 60/min throttle, 30-day inbound retention, `ResolveRequester`, `CannedVariables`) is set in code: `hd.New(func(cfg *hd.Config) { cfg.ReferencePrefix = "SUP" })`.
 
 ## Usage
 
@@ -78,9 +85,41 @@ history, err := ticket.History(r)
 
 Create `hd.SLAPolicy` rows (`model.Create`). The most specific active policy wins: department + priority, department only, priority only, then a generic one. `BusinessHours` (`{"mon": {"09:00", "18:00"}, ...}`, UTC) makes due dates count only open minutes; without it the clock runs 24/7. `hd.CheckBreaches` flags each breach once and dispatches `SLAFirstResponseBreached` / `SLAResolutionBreached`.
 
+### Canned responses and knowledge base
+
+```go
+replies, err := hd.CannedResponses(&ticket.DepartmentID).Get(r) // active, for the department + global ones
+text, err := replies[0].Render(r, ticket, &bob)                  // {ticket_code} {user_name} {agent_name} {department}
+
+article, err := hd.MakeKbArticle(r, hd.KbArticle{Title: "Reset your password", Body: "...", IsPublished: true})
+found, err := hd.SearchKnowledgeBase(r, "password", nil) // published, title or body, case insensitive
+article.RecordView(r)
+```
+
+Extra placeholders: `cfg.CannedVariables = map[string]hd.CannedVariable{"order": func(ctx, t, agent) (string, error) {...}}`. A custom name never overrides a core one; an unknown placeholder stays as written.
+
+### Inbound email
+
+Point the provider at `POST /help-desk/webhooks/{mailgun,sendgrid,resend,postmark}`. Each route fails closed (403) until its secret is set. An email is stored once per Message-ID and a queued `ProcessInboundEmail` job turns it into a reply (matched by In-Reply-To, References, then a reference number in the subject) or a new ticket with source `email`, in the department of the `hd.EmailChannel` it was sent to, else the first active department. Bodies are stored as escaped text, never as markup. Tell the package who the sender is:
+
+```go
+hd.New(func(cfg *hd.Config) {
+	cfg.ResolveRequester = func(ctx context.Context, email, name string) (*hd.Actor, error) {
+		user, err := model.Query[User]().WhereEq("email", email).First(ctx)
+		if db.IsNotFound(err) {
+			return nil, nil // the email is marked failed
+		}
+		a := hd.NewActor("User", user.ID).Named(user.Name, user.Email)
+		return &a, err
+	}
+})
+```
+
+There is no IMAP poller: feed messages from any other source with `hd.StoreInbound(ctx, "imap", hd.InboundMessage{...})`.
+
 ### Events
 
-`TicketCreated`, `TicketStatusChanged`, `TicketPriorityChanged`, `TicketAssigned`, `TicketUnassigned`, `TicketClosed`, `TicketReopened`, `CommentAdded`, `AttachmentAdded`, `AttachmentRemoved`, `SLAFirstResponseBreached`, `SLAResolutionBreached`.
+`TicketCreated`, `TicketStatusChanged`, `TicketPriorityChanged`, `TicketAssigned`, `TicketUnassigned`, `TicketClosed`, `TicketReopened`, `CommentAdded`, `AttachmentAdded`, `AttachmentRemoved`, `SLAFirstResponseBreached`, `SLAResolutionBreached`, `InboundEmailReceived`, `InboundEmailProcessed`.
 
 ## Testing
 

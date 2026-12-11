@@ -90,6 +90,7 @@ type Ticket struct {
 	// Priority is a TicketPriority value; read it with CurrentPriority.
 	Priority                   string
 	Source                     string
+	EmailMessageID             *string
 	AppKey                     *string
 	CompanyID                  *string
 	SLAPolicyID                *int64 `db:"sla_policy_id"`
@@ -119,11 +120,12 @@ type TicketComment struct {
 	AuthorID   *string
 	Body       string
 	// CommentType is a CommentType value.
-	CommentType string
-	IsInternal  bool
-	Metadata    *db.JSON[map[string]any]
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	CommentType    string
+	IsInternal     bool
+	EmailMessageID *string
+	Metadata       *db.JSON[map[string]any]
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 func (TicketComment) TableName() string { return "help_desk_ticket_comments" }
