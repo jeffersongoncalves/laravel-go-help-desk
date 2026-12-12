@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -184,7 +185,7 @@ type Config struct {
 	// postmark), default help-desk/webhooks; "" = no routes. Each fails closed (403) until its
 	// secret is set.
 	WebhookPrefix string
-	// WebhookRateLimit is requests per minute per client on those routes, default 60 (0 = off).
+	// WebhookRateLimit is requests per minute per client on the webhook and API routes, default 60 (0 = off).
 	WebhookRateLimit int
 	// MailgunSigningKey is HELPDESK_MAILGUN_SIGNING_KEY.
 	MailgunSigningKey string
@@ -201,6 +202,23 @@ type Config struct {
 	StoreRawPayload bool
 	// InboundRetentionDays is how long help-desk:clean-emails keeps processed emails, default 30.
 	InboundRetentionDays int
+
+	// APIClients are the satellite apps allowed on the signed ticket API, by app key. None = no
+	// API routes.
+	APIClients map[string]APIClient
+	// APIPrefix is where the API routes live, default help-desk/api.
+	APIPrefix string
+	// APITolerance is HELPDESK_API_TOLERANCE: how far a request's timestamp may drift, default 5
+	// minutes. Each nonce is accepted once.
+	APITolerance time.Duration
+	// MaxInlineAttachmentKB is HELPDESK_API_MAX_INLINE_ATTACHMENT: the cap of a base64 attachment
+	// sent over the API, default 2048.
+	MaxInlineAttachmentKB int
+
+	// APIURL, APISecret and APITimeout (HELPDESK_API_URL, HELPDESK_API_SECRET, HELPDESK_API_TIMEOUT
+	// in seconds, default 10) are the satellite side: see Remote. APIAppKey defaults to AppKey.
+	APIURL, APIAppKey, APISecret string
+	APITimeout                   time.Duration
 }
 
 // DefaultConfig is the config without env vars.
@@ -208,7 +226,8 @@ func DefaultConfig() Config {
 	return Config{ReferencePrefix: "HD", DefaultStatus: Open, DefaultPriority: Medium, AllowReopen: true,
 		AttachmentDisk: "local", AttachmentPath: "help-desk/attachments",
 		AllowedExtensions: []string{"jpg", "jpeg", "png", "gif", "pdf", "doc", "docx", "xls", "xlsx", "csv", "txt", "zip"},
-		MaxFileSizeKB:     10240, WebhookPrefix: "help-desk/webhooks", WebhookRateLimit: 60, InboundRetentionDays: 30}
+		MaxFileSizeKB:     10240, WebhookPrefix: "help-desk/webhooks", WebhookRateLimit: 60, InboundRetentionDays: 30,
+		APIPrefix: "help-desk/api", APITolerance: 5 * time.Minute, MaxInlineAttachmentKB: 2048, APITimeout: 10 * time.Second}
 }
 
 // HelpDesk is the package.
@@ -244,6 +263,11 @@ func (h *HelpDesk) Register(app *laravel.Registrar) error {
 	cfg.ResendWebhookSecret = env.String("HELPDESK_RESEND_WEBHOOK_SECRET", "")
 	cfg.ResendAPIKey = env.String("HELPDESK_RESEND_API_KEY", env.String("RESEND_API_KEY", ""))
 	cfg.StoreRawPayload = env.Bool("HELPDESK_STORE_RAW_PAYLOAD", false)
+	cfg.APITolerance = time.Duration(env.Int("HELPDESK_API_TOLERANCE", 300)) * time.Second
+	cfg.MaxInlineAttachmentKB = env.Int("HELPDESK_API_MAX_INLINE_ATTACHMENT", cfg.MaxInlineAttachmentKB)
+	cfg.APIURL = env.String("HELPDESK_API_URL", "")
+	cfg.APISecret = env.String("HELPDESK_API_SECRET", "")
+	cfg.APITimeout = time.Duration(env.Int("HELPDESK_API_TIMEOUT", 10)) * time.Second
 	for _, c := range h.configure {
 		c(&cfg)
 	}
@@ -252,16 +276,20 @@ func (h *HelpDesk) Register(app *laravel.Registrar) error {
 	app.Migrations(append(slices.Clone(Migrations), EmailMigrations...)...)
 	app.Commands(&CheckSLABreachesCommand{}, &CloseStaleCommand{}, &CleanEmailsCommand{})
 	app.Jobs(ProcessInboundEmail{})
-	if prefix := strings.Trim(cfg.WebhookPrefix, "/"); prefix != "" {
-		app.Bare(func(route *routing.Router, _ *config.Config) {
-			for _, driver := range []string{"mailgun", "sendgrid", "resend", "postmark"} {
-				r := route.Post("/"+prefix+"/"+driver, h.inbound(driver)).Name("help-desk.webhooks." + driver)
-				if cfg.WebhookRateLimit > 0 {
-					r.Middleware(middleware.Throttle{Limit: rate.PerMinute(cfg.WebhookRateLimit), Bucket: "help-desk.webhooks"})
-				}
-			}
-		})
+	var throttle []web.Middleware
+	if cfg.WebhookRateLimit > 0 {
+		throttle = append(throttle, middleware.Throttle{Limit: rate.PerMinute(cfg.WebhookRateLimit), Bucket: "help-desk"})
 	}
+	app.Bare(func(route *routing.Router, _ *config.Config) {
+		if prefix := strings.Trim(cfg.WebhookPrefix, "/"); prefix != "" {
+			for _, driver := range []string{"mailgun", "sendgrid", "resend", "postmark"} {
+				route.Post("/"+prefix+"/"+driver, h.inbound(driver)).Name("help-desk.webhooks." + driver).Middleware(throttle...)
+			}
+		}
+		if prefix := strings.Trim(cfg.APIPrefix, "/"); prefix != "" && len(cfg.APIClients) > 0 {
+			h.apiRoutes(route.Prefix("/"+prefix), throttle)
+		}
+	})
 	return nil
 }
 

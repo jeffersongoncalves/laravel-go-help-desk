@@ -1,6 +1,7 @@
 package helpdesk
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"path"
@@ -50,6 +51,8 @@ type NewTicket struct {
 	DueAt       *time.Time
 	// EmailMessageID is the Message-ID of the email that opened the ticket, for threading replies.
 	EmailMessageID string
+	// AppKey "" = Config.AppKey. The API sets the calling app's key.
+	AppKey string
 	// Metadata is extra metadata; requester, company and app are set by the package.
 	Metadata map[string]any
 }
@@ -66,9 +69,10 @@ func OpenTicket(ctx context.Context, requester Actor, n NewTicket) (Ticket, erro
 	if strings.TrimSpace(n.CompanyName) != "" {
 		metadata["company"] = map[string]any{"name": n.CompanyName}
 	}
-	if cfg.AppKey != "" {
-		app := map[string]any{"key": cfg.AppKey}
-		if cfg.AppName != "" {
+	appKey := cmp.Or(n.AppKey, cfg.AppKey)
+	if appKey != "" {
+		app := map[string]any{"key": appKey}
+		if cfg.AppName != "" && appKey == cfg.AppKey {
 			app["name"] = cfg.AppName
 		}
 		metadata["app"] = app
@@ -83,7 +87,7 @@ func OpenTicket(ctx context.Context, requester Actor, n NewTicket) (Ticket, erro
 	uuid := str.UUID()
 	t := Ticket{UUID: uuid, ReferenceNumber: "TMP-" + uuid, DepartmentID: n.DepartmentID, CategoryID: n.CategoryID,
 		UserType: requester.Kind, UserID: requester.ID, Title: n.Title, Description: n.Description,
-		Status: string(cfg.DefaultStatus), Priority: string(priority), Source: source, AppKey: opt(cfg.AppKey),
+		Status: string(cfg.DefaultStatus), Priority: string(priority), Source: source, AppKey: opt(appKey),
 		CompanyID: opt(n.CompanyID), DueAt: n.DueAt, EmailMessageID: opt(n.EmailMessageID), Metadata: ptr(db.NewJSON(metadata))}
 	if err := model.Create(ctx, &t); err != nil {
 		return t, err

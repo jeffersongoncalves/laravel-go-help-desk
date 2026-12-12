@@ -6,7 +6,7 @@
 [![Tests](https://img.shields.io/github/actions/workflow/status/jeffersongoncalves/laravel-go-help-desk/tests.yml?branch=main&label=tests&style=flat-square)](https://github.com/jeffersongoncalves/laravel-go-help-desk/actions/workflows/tests.yml)
 [![License](https://img.shields.io/github/license/jeffersongoncalves/laravel-go-help-desk?style=flat-square)](LICENSE.md)
 
-Help desk and ticketing for [Laravel for Go](https://go.laravel.com): tickets with departments, categories, comments (replies, internal notes, system comments), attachments, watchers, an audit history, status rules, SLA policies (business hours, pauses, breach checks), canned responses, a knowledge base and inbound email (Mailgun, SendGrid, Resend, Postmark). Every change dispatches an event.
+Help desk and ticketing for [Laravel for Go](https://go.laravel.com): tickets with departments, categories, comments (replies, internal notes, system comments), attachments, watchers, an audit history, status rules, SLA policies (business hours, pauses, breach checks), canned responses, a knowledge base, inbound email (Mailgun, SendGrid, Resend, Postmark) and a signed HTTP API for satellite apps. Every change dispatches an event.
 
 Go port of [jeffersongoncalves/laravel-help-desk](https://github.com/jeffersongoncalves/laravel-help-desk). Every operation returns an `error`; a disallowed status change, file type or file size is a `*web.Error` with status 422.
 
@@ -26,7 +26,7 @@ laravel.Options{
 }
 ```
 
-`Register` adds the migrations (thirteen `help_desk_*` tables), three commands, the inbound email job and the webhook routes. Schedule the commands in the app:
+`Register` adds the migrations (thirteen `help_desk_*` tables), three commands, the inbound email job, the webhook routes and, with `APIClients`, the ticket API. Schedule the commands in the app:
 
 ```go
 s.Command("help-desk:check-sla-breaches").EveryFiveMinutes()
@@ -48,6 +48,9 @@ s.Command("help-desk:clean-emails").Daily()
 | `HELPDESK_RESEND_WEBHOOK_SECRET` | | Resend (Svix) signing secret, `whsec_...` |
 | `HELPDESK_RESEND_API_KEY` | `RESEND_API_KEY` | Fetches the body Resend's webhook leaves out |
 | `HELPDESK_STORE_RAW_PAYLOAD` | `false` | Keep the webhook body on the inbound email |
+| `HELPDESK_API_TOLERANCE` | `300` | Seconds a signed API request's timestamp may drift |
+| `HELPDESK_API_MAX_INLINE_ATTACHMENT` | `2048` | KB cap of a base64 attachment sent over the API |
+| `HELPDESK_API_URL` / `HELPDESK_API_SECRET` / `HELPDESK_API_TIMEOUT` | timeout `10` | Satellite side: the central API and this app's secret (its key is `HELPDESK_APP_KEY`) |
 
 The rest (reference prefix `HD`, default status and priority, attachment path, allowed extensions, 10 MB limit, webhook prefix `help-desk/webhooks` and its 60/min throttle, 30-day inbound retention, `ResolveRequester`, `CannedVariables`) is set in code: `hd.New(func(cfg *hd.Config) { cfg.ReferencePrefix = "SUP" })`.
 
@@ -116,6 +119,31 @@ hd.New(func(cfg *hd.Config) {
 ```
 
 There is no IMAP poller: feed messages from any other source with `hd.StoreInbound(ctx, "imap", hd.InboundMessage{...})`.
+
+### Ticket API for satellite apps
+
+An app without the help desk database reaches a central one over signed HTTP. On the central app, list the satellites:
+
+```go
+cfg.APIClients = map[string]hd.APIClient{
+	"portal": {Secrets: []string{current, previous}, ActorTypes: []string{"PortalUser"}},
+}
+```
+
+That adds `/help-desk/api`: `GET|POST tickets`, `GET tickets/by-reference?reference=`, `GET|PATCH tickets/{uuid}`, `POST tickets/{uuid}/status` (open or closed only), `POST tickets/{uuid}/comments` (public replies only), `GET|POST tickets/{uuid}/attachments`, `GET tickets/{uuid}/attachments/{uuid}`, `GET departments`, `GET departments/{id}/categories`. Each request is signed with HMAC-SHA256 over the app key, method, request URI, timestamp, nonce and body hash (`hd.Signature`, headers `X-HelpDesk-*`); a stale timestamp, a reused nonce or a wrong signature is one generic 401. A satellite only sees its own tickets (another app's are 404) and may only act as its `ActorTypes`.
+
+On the satellite, set `HELPDESK_APP_KEY`, `HELPDESK_API_URL` (`https://desk.example.com/help-desk/api`) and `HELPDESK_API_SECRET`, then:
+
+```go
+remote := hd.RemoteFrom(r)
+ticket, err := remote.OpenTicket(r, pat, hd.NewRemoteTicket{DepartmentID: 1, Title: "Printer", Description: "Jammed"})
+mine, page, err := remote.Tickets(r, pat, "", 1, 15)
+remote.Reply(r, pat, ticket.UUID, "Any news?")
+remote.Attach(r, pat, ticket.UUID, "log.txt", "text/plain", contents)
+remote.ChangeStatus(r, pat, ticket.UUID, hd.Closed)
+```
+
+A non-2xx answer is an `*hd.APIError` with its status.
 
 ### Events
 
